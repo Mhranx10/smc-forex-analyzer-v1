@@ -1,0 +1,532 @@
+{
+  "name": "SMC Forex Analyzer V2 - Gold + Auto",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 4
+            }
+          ]
+        }
+      },
+      "id": "baede81d-4194-4bf5-8b5a-23920378ceab",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const SYMBOLS = [\n  { symbol: \"EUR/USD\", type: \"forex\" },\n  { symbol: \"GBP/USD\", type: \"forex\" },\n  { symbol: \"USD/JPY\", type: \"forex\" },\n  { symbol: \"AUD/USD\", type: \"forex\" },\n  { symbol: \"XAU/USD\", type: \"gold\" }\n];\n\nconst INTERVALS = [\"5min\", \"15min\", \"1h\", \"4h\"];\n\nconst out = [];\n\nfor (const item of SYMBOLS) {\n  for (const interval of INTERVALS) {\n    out.push({\n      json: {\n        symbol: item.symbol,\n        asset_type: item.type,\n        interval\n      }\n    });\n  }\n}\n\nreturn out;"
+      },
+      "id": "cdb8a634-59a3-4dd3-812e-62e895ad2bd3",
+      "name": "Define Symbols & Timeframes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.twelvedata.com/time_series",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpQueryAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "interval",
+              "value": "={{$json.interval}}"
+            },
+            {
+              "name": "outputsize",
+              "value": "500"
+            },
+            {
+              "name": "symbol",
+              "value": "={{$json.symbol}}"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 8,
+              "batchInterval": 60000
+            }
+          }
+        }
+      },
+      "id": "879bde13-91c8-4689-9a1d-4bb2bd9813fa",
+      "name": "Get Market Data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        464,
+        -32
+      ],
+      "credentials": {
+        "httpQueryAuth": {
+          "id": "QV0YnoWqnTWPcJ4G",
+          "name": "Query Auth account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n\n  return {\n    json: {\n      symbol: data.meta?.symbol || null,\n      asset_type: data.asset_type || \"forex\",\n      interval: data.meta?.interval || null,\n      candles: (data.values || []).map(candle => ({\n        datetime: candle.datetime,\n        open: Number(candle.open),\n        high: Number(candle.high),\n        low: Number(candle.low),\n        close: Number(candle.close),\n        volume: candle.volume ? Number(candle.volume) : null\n      }))\n    }\n  };\n});"
+      },
+      "id": "3f25b336-60c8-4411-bbfa-c810415991da",
+      "name": "Normalize Market Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const LEFT = 3;\nconst RIGHT = 3;\nconst ATR_PERIOD = 14;\n\nfunction calculateATR(candles, period) {\n  const tr = [];\n  for (let i = 0; i < candles.length; i++) {\n    if (i === 0) {\n      tr.push(candles[i].high - candles[i].low);\n      continue;\n    }\n    const current = candles[i];\n    const previous = candles[i - 1];\n    const trueRange = Math.max(\n      current.high - current.low,\n      Math.abs(current.high - previous.close),\n      Math.abs(current.low - previous.close)\n    );\n    tr.push(trueRange);\n  }\n  const atr = [];\n  for (let i = 0; i < tr.length; i++) {\n    if (i < period - 1) {\n      atr.push(null);\n      continue;\n    }\n    const window = tr.slice(i - period + 1, i + 1);\n    const average = window.reduce((sum, value) => sum + value, 0) / period;\n    atr.push(average);\n  }\n  return atr;\n}\n\nfunction detectSwings(candles, left, right) {\n  const swings = [];\n  for (let i = left; i < candles.length - right; i++) {\n    const current = candles[i];\n    let isSwingHigh = true;\n    let isSwingLow = true;\n    for (let j = i - left; j <= i + right; j++) {\n      if (j === i) continue;\n      if (candles[j].high >= current.high) isSwingHigh = false;\n      if (candles[j].low <= current.low) isSwingLow = false;\n    }\n    if (isSwingHigh) {\n      swings.push({ type: \"SWING_HIGH\", index: i, datetime: current.datetime, price: current.high });\n    }\n    if (isSwingLow) {\n      swings.push({ type: \"SWING_LOW\", index: i, datetime: current.datetime, price: current.low });\n    }\n  }\n  return swings;\n}\n\nreturn items.map(item => {\n  const { symbol, asset_type, interval, candles } = item.json;\n  const atr = calculateATR(candles, ATR_PERIOD);\n  const swings = detectSwings(candles, LEFT, RIGHT);\n  const lastValidATR = [...atr].reverse().find(value => value !== null);\n  return {\n    json: {\n      symbol,\n      asset_type,\n      interval,\n      candles,\n      settings: { swing_left: LEFT, swing_right: RIGHT, atr_period: ATR_PERIOD },\n      atr: lastValidATR,\n      swings,\n      swing_highs: swings.filter(s => s.type === \"SWING_HIGH\"),\n      swing_lows: swings.filter(s => s.type === \"SWING_LOW\")\n    }\n  };\n});"
+      },
+      "id": "e0b91332-4bec-4d4b-833e-f92e8ed87d47",
+      "name": "SMC - Structure Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const isGold = data.asset_type === \"gold\";\n  const BOS_ATR_MULTIPLIER = isGold ? 0.15 : 0.10;\n\n  const candles = data.candles || [];\n  const swings = data.swings || [];\n  const atr = data.atr || 0;\n\n  const swingHighs = swings.filter(s => s.type === \"SWING_HIGH\").sort((a, b) => a.index - b.index);\n  const swingLows = swings.filter(s => s.type === \"SWING_LOW\").sort((a, b) => a.index - b.index);\n\n  const bosEvents = [];\n\n  for (let i = 0; i < candles.length; i++) {\n    const candle = candles[i];\n    const previousSwingHigh = swingHighs.filter(s => s.index < i).at(-1);\n    const previousSwingLow = swingLows.filter(s => s.index < i).at(-1);\n\n    if (previousSwingHigh && atr && candle.close > previousSwingHigh.price + atr * BOS_ATR_MULTIPLIER) {\n      bosEvents.push({\n        type: \"BOS\", direction: \"BULLISH\", candle_index: i,\n        datetime: candle.datetime, close: candle.close,\n        broken_level: previousSwingHigh.price, atr\n      });\n    }\n\n    if (previousSwingLow && atr && candle.close < previousSwingLow.price - atr * BOS_ATR_MULTIPLIER) {\n      bosEvents.push({\n        type: \"BOS\", direction: \"BEARISH\", candle_index: i,\n        datetime: candle.datetime, close: candle.close,\n        broken_level: previousSwingLow.price, atr\n      });\n    }\n  }\n\n  return {\n    json: {\n      ...data,\n      bos_events: bosEvents,\n      last_bos: bosEvents.at(-1) || null,\n      bos_settings: { atr_multiplier: BOS_ATR_MULTIPLIER, confirmation: \"CLOSE\" }\n    }\n  };\n});"
+      },
+      "id": "0cf49aa2-dda0-4a20-9f47-2862d3733298",
+      "name": "SMC - BOS Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const bosEvents = data.bos_events || [];\n  let currentStructure = \"UNKNOWN\";\n  let previousStructure = null;\n  const structureEvents = [];\n\n  for (const bos of bosEvents) {\n    const newStructure = bos.direction === \"BULLISH\" ? \"BULLISH\" : \"BEARISH\";\n    if (currentStructure === \"UNKNOWN\") {\n      currentStructure = newStructure;\n      structureEvents.push({ type: \"INITIAL_STRUCTURE\", direction: newStructure, datetime: bos.datetime, candle_index: bos.candle_index });\n      continue;\n    }\n    if (newStructure !== currentStructure) {\n      previousStructure = currentStructure;\n      currentStructure = newStructure;\n      structureEvents.push({\n        type: \"CHoCH\", direction: newStructure, previous_direction: previousStructure,\n        datetime: bos.datetime, candle_index: bos.candle_index,\n        broken_level: bos.broken_level, close: bos.close\n      });\n    }\n  }\n\n  return {\n    json: {\n      ...data,\n      current_structure: currentStructure,\n      structure_events: structureEvents,\n      last_structure_event: structureEvents.at(-1) || null\n    }\n  };\n});"
+      },
+      "id": "64de81f3-bf45-460b-b2ba-ac4637b50d36",
+      "name": "SMC - CHoCH MSS Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const candles = data.candles || [];\n  const swings = data.swings || [];\n  const atr = data.atr || 0;\n\n  const swingHighs = swings.filter(s => s.type === \"SWING_HIGH\");\n  const swingLows = swings.filter(s => s.type === \"SWING_LOW\");\n\n  const liquiditySweeps = [];\n\n  for (let i = 0; i < candles.length; i++) {\n    const candle = candles[i];\n    const previousHigh = swingHighs.filter(s => s.index < i).at(-1);\n    const previousLow = swingLows.filter(s => s.index < i).at(-1);\n\n    if (previousHigh && candle.high > previousHigh.price && candle.close < previousHigh.price) {\n      liquiditySweeps.push({\n        type: \"BUY_SIDE_LIQUIDITY_SWEEP\", direction: \"BEARISH\",\n        candle_index: i, datetime: candle.datetime,\n        liquidity_level: previousHigh.price, high: candle.high, close: candle.close\n      });\n    }\n\n    if (previousLow && candle.low < previousLow.price && candle.close > previousLow.price) {\n      liquiditySweeps.push({\n        type: \"SELL_SIDE_LIQUIDITY_SWEEP\", direction: \"BULLISH\",\n        candle_index: i, datetime: candle.datetime,\n        liquidity_level: previousLow.price, low: candle.low, close: candle.close\n      });\n    }\n  }\n\n  return {\n    json: {\n      ...data,\n      liquidity_sweeps: liquiditySweeps,\n      last_liquidity_sweep: liquiditySweeps.at(-1) || null\n    }\n  };\n});"
+      },
+      "id": "c728120c-91cd-44c0-be23-919d359cf26f",
+      "name": "SMC - Liquidity Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1568,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const isGold = data.asset_type === \"gold\";\n  const MIN_FVG_ATR = isGold ? 0.15 : 0.10;\n\n  const candles = data.candles || [];\n  const atr = data.atr || 0;\n  const fvgs = [];\n\n  for (let i = 2; i < candles.length; i++) {\n    const candle1 = candles[i - 2];\n    const candle3 = candles[i];\n\n    const bullishGap = candle3.low - candle1.high;\n    if (bullishGap > 0 && bullishGap >= atr * MIN_FVG_ATR) {\n      fvgs.push({\n        type: \"BULLISH_FVG\", direction: \"BULLISH\", candle_index: i,\n        datetime: candle3.datetime, top: candle3.low, bottom: candle1.high,\n        size: bullishGap, midpoint: (candle3.low + candle1.high) / 2\n      });\n    }\n\n    const bearishGap = candle1.low - candle3.high;\n    if (bearishGap > 0 && bearishGap >= atr * MIN_FVG_ATR) {\n      fvgs.push({\n        type: \"BEARISH_FVG\", direction: \"BEARISH\", candle_index: i,\n        datetime: candle3.datetime, top: candle1.low, bottom: candle3.high,\n        size: bearishGap, midpoint: (candle1.low + candle3.high) / 2\n      });\n    }\n  }\n\n  return {\n    json: { ...data, fvgs, last_fvg: fvgs.at(-1) || null }\n  };\n});"
+      },
+      "id": "40a634e8-a22b-46a5-8477-1f67e5efcb44",
+      "name": "SMC - FVG Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const isGold = data.asset_type === \"gold\";\n  const MIN_IMPULSE_ATR = isGold ? 0.60 : 0.50;\n\n  const candles = data.candles || [];\n  const swings = data.swings || [];\n  const atr = data.atr || 0;\n\n  const swingHighs = swings.filter(s => s.type === \"SWING_HIGH\");\n  const swingLows = swings.filter(s => s.type === \"SWING_LOW\");\n  const orderBlocks = [];\n\n  for (let i = 1; i < candles.length; i++) {\n    const current = candles[i];\n    const previous = candles[i - 1];\n\n    const bullishImpulse = current.close - previous.close;\n    if (previous.close < previous.open && current.close > current.open && bullishImpulse >= atr * MIN_IMPULSE_ATR) {\n      const brokenHigh = swingHighs.find(s => s.index < i && current.close > s.price);\n      if (brokenHigh) {\n        orderBlocks.push({\n          type: \"BULLISH_ORDER_BLOCK\", direction: \"BULLISH\", candle_index: i - 1,\n          datetime: previous.datetime, high: previous.high, low: previous.low,\n          open: previous.open, close: previous.close, broken_level: brokenHigh.price,\n          impulse_candle_index: i\n        });\n      }\n    }\n\n    const bearishImpulse = previous.close - current.close;\n    if (previous.close > previous.open && current.close < current.open && bearishImpulse >= atr * MIN_IMPULSE_ATR) {\n      const brokenLow = swingLows.find(s => s.index < i && current.close < s.price);\n      if (brokenLow) {\n        orderBlocks.push({\n          type: \"BEARISH_ORDER_BLOCK\", direction: \"BEARISH\", candle_index: i - 1,\n          datetime: previous.datetime, high: previous.high, low: previous.low,\n          open: previous.open, close: previous.close, broken_level: brokenLow.price,\n          impulse_candle_index: i\n        });\n      }\n    }\n  }\n\n  return {\n    json: { ...data, order_blocks: orderBlocks, last_order_block: orderBlocks.at(-1) || null }\n  };\n});"
+      },
+      "id": "d1046419-f8aa-4739-a710-0c1e189a087c",
+      "name": "SMC - Order Block Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2016,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const swings = data.swings || [];\n  const candles = data.candles || [];\n\n  const swingHighs = swings.filter(s => s.type === \"SWING_HIGH\").sort((a, b) => a.index - b.index);\n  const swingLows = swings.filter(s => s.type === \"SWING_LOW\").sort((a, b) => a.index - b.index);\n\n  const lastSwingHigh = swingHighs.at(-1);\n  const lastSwingLow = swingLows.at(-1);\n\n  let premiumDiscount = null;\n\n  if (lastSwingHigh && lastSwingLow && candles.length > 0) {\n    const rangeHigh = lastSwingHigh.price;\n    const rangeLow = lastSwingLow.price;\n    const equilibrium = (rangeHigh + rangeLow) / 2;\n    const lastCandle = candles.at(-1);\n    const currentPrice = lastCandle.close;\n    const zone = currentPrice > equilibrium ? \"PREMIUM\" : \"DISCOUNT\";\n\n    premiumDiscount = { range_high: rangeHigh, range_low: rangeLow, equilibrium, current_price: currentPrice, zone };\n  }\n\n  return {\n    json: { ...data, premium_discount: premiumDiscount }\n  };\n});"
+      },
+      "id": "8435a327-a03b-4bff-bdc5-5a853a435fb2",
+      "name": "SMC - Premium Discount Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const data = item.json;\n  const structure = data.current_structure || \"UNKNOWN\";\n  const lastBos = data.last_bos || null;\n  const lastChoch = data.last_structure_event || null;\n\n  let bias = \"NEUTRAL\";\n  let confidence = 0;\n\n  if (structure === \"BULLISH\") { bias = \"BULLISH\"; confidence += 1; }\n  if (structure === \"BEARISH\") { bias = \"BEARISH\"; confidence += 1; }\n\n  if (lastBos) {\n    if (lastBos.direction === \"BULLISH\" && bias === \"BULLISH\") confidence += 1;\n    if (lastBos.direction === \"BEARISH\" && bias === \"BEARISH\") confidence += 1;\n  }\n\n  if (lastChoch && lastChoch.type === \"CHoCH\") {\n    if (lastChoch.direction === \"BULLISH\" && bias === \"BULLISH\") confidence += 1;\n    if (lastChoch.direction === \"BEARISH\" && bias === \"BEARISH\") confidence += 1;\n  }\n\n  return {\n    json: {\n      ...data,\n      htf_bias: bias,\n      htf_bias_confidence: confidence,\n      htf_bias_engine: { timeframe: data.interval, method: \"BOS + CHoCH + Current Structure\" }\n    }\n  };\n});"
+      },
+      "id": "f8fd0174-826c-4aaf-b230-33690d3bc5bb",
+      "name": "SMC - HTF Bias Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2464,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst bySymbol = {};\n\nfor (const item of items) {\n  const data = item.json;\n  const symbol = data.symbol;\n  if (!symbol) continue;\n  if (!bySymbol[symbol]) bySymbol[symbol] = {};\n  bySymbol[symbol].asset_type = data.asset_type || \"forex\";\n  const interval = data.interval;\n  if (interval === \"5min\") bySymbol[symbol].m5 = data;\n  if (interval === \"15min\") bySymbol[symbol].m15 = data;\n  if (interval === \"1h\") bySymbol[symbol].h1 = data;\n  if (interval === \"4h\") bySymbol[symbol].h4 = data;\n}\n\nreturn Object.keys(bySymbol).map(symbol => {\n  const tf = bySymbol[symbol];\n  return {\n    json: {\n      symbol,\n      asset_type: tf.asset_type,\n      timeframes: tf,\n      context: {\n        h4_bias: tf.h4?.htf_bias || \"UNKNOWN\",\n        h1_bias: tf.h1?.htf_bias || \"UNKNOWN\",\n        m15_bias: tf.m15?.htf_bias || \"UNKNOWN\",\n        m5_bias: tf.m5?.htf_bias || \"UNKNOWN\"\n      }\n    }\n  };\n});"
+      },
+      "id": "89b9a3ef-d019-4992-8dce-4ae1b8df41ff",
+      "name": "SMC - Multi-Timeframe Context V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2688,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const input = item.json;\n  const isGold = input.asset_type === \"gold\";\n  const minimumScore = isGold ? 65 : 60;\n\n  const timeframes = input.timeframes || {};\n  const context = input.context || {};\n  const m5 = timeframes.m5 || {};\n\n  let bullishScore = 0;\n  let bearishScore = 0;\n  const bullishReasons = [];\n  const bearishReasons = [];\n\n  if (context.h4_bias === \"BULLISH\") { bullishScore += 25; bullishReasons.push(\"4H bullish bias\"); }\n  if (context.h4_bias === \"BEARISH\") { bearishScore += 25; bearishReasons.push(\"4H bearish bias\"); }\n  if (context.h1_bias === \"BULLISH\") { bullishScore += 20; bullishReasons.push(\"1H bullish bias\"); }\n  if (context.h1_bias === \"BEARISH\") { bearishScore += 20; bearishReasons.push(\"1H bearish bias\"); }\n  if (context.m15_bias === \"BULLISH\") { bullishScore += 15; bullishReasons.push(\"15M bullish structure\"); }\n  if (context.m15_bias === \"BEARISH\") { bearishScore += 15; bearishReasons.push(\"15M bearish structure\"); }\n  if (context.m5_bias === \"BULLISH\") { bullishScore += 15; bullishReasons.push(\"5M bullish structure\"); }\n  if (context.m5_bias === \"BEARISH\") { bearishScore += 15; bearishReasons.push(\"5M bearish structure\"); }\n\n  const m5Sweep = m5.last_liquidity_sweep;\n  if (m5Sweep) {\n    if (m5Sweep.direction === \"BULLISH\") { bullishScore += 10; bullishReasons.push(\"5M bullish liquidity sweep\"); }\n    if (m5Sweep.direction === \"BEARISH\") { bearishScore += 10; bearishReasons.push(\"5M bearish liquidity sweep\"); }\n  }\n\n  const m5FVG = m5.last_fvg;\n  if (m5FVG) {\n    if (m5FVG.direction === \"BULLISH\") { bullishScore += 10; bullishReasons.push(\"5M bullish FVG\"); }\n    if (m5FVG.direction === \"BEARISH\") { bearishScore += 10; bearishReasons.push(\"5M bearish FVG\"); }\n  }\n\n  const m5OB = m5.last_order_block;\n  if (m5OB) {\n    if (m5OB.direction === \"BULLISH\") { bullishScore += 10; bullishReasons.push(\"5M bullish order block\"); }\n    if (m5OB.direction === \"BEARISH\") { bearishScore += 10; bearishReasons.push(\"5M bearish order block\"); }\n  }\n\n  let direction = \"NO_TRADE\";\n  let score = Math.max(bullishScore, bearishScore);\n  let reasons = [];\n\n  if (bullishScore > bearishScore) { direction = \"BUY\"; reasons = bullishReasons; }\n  if (bearishScore > bullishScore) { direction = \"SELL\"; reasons = bearishReasons; }\n\n  const setupValid = score >= minimumScore && direction !== \"NO_TRADE\";\n\n  return {\n    json: {\n      ...input,\n      confluence: { direction, score, bullish_score: bullishScore, bearish_score: bearishScore, minimum_score: minimumScore, setup_valid: setupValid, reasons }\n    }\n  };\n});"
+      },
+      "id": "05b87fc1-16ac-416e-ac9e-7eb0cfe8caa3",
+      "name": "SMC - Confluence Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2912,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const input = item.json;\n  const confluence = input.confluence || {};\n  const m5 = input.timeframes?.m5 || {};\n  const candles = m5.candles || [];\n  const direction = confluence.direction;\n\n  let entryConfirmation = false;\n  let confirmationType = null;\n  let entryPrice = null;\n\n  if (candles.length >= 6 && direction !== \"NO_TRADE\") {\n    const lastCandle = candles.at(-1);\n    const previousCandles = candles.slice(-6, -1);\n    const previousHigh = Math.max(...previousCandles.map(c => c.high));\n    const previousLow = Math.min(...previousCandles.map(c => c.low));\n\n    if (direction === \"BUY\" && lastCandle.close > previousHigh) {\n      entryConfirmation = true;\n      confirmationType = \"5M_BULLISH_STRUCTURE_BREAK\";\n      entryPrice = lastCandle.close;\n    }\n    if (direction === \"SELL\" && lastCandle.close < previousLow) {\n      entryConfirmation = true;\n      confirmationType = \"5M_BEARISH_STRUCTURE_BREAK\";\n      entryPrice = lastCandle.close;\n    }\n  }\n\n  return {\n    json: {\n      ...input,\n      entry_confirmation: { valid: entryConfirmation, direction, type: confirmationType, entry_price: entryPrice, timeframe: \"5min\" }\n    }\n  };\n});"
+      },
+      "id": "f34bcb39-5f74-44a8-9d31-2da6d1ecf3ae",
+      "name": "SMC - 5M Entry Confirmation V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3136,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const input = item.json;\n  const isGold = input.asset_type === \"gold\";\n  const entryConfirmation = input.entry_confirmation || {};\n  const m5 = input.timeframes?.m5 || {};\n  const swings = m5.swings || [];\n  const liquiditySweeps = m5.liquidity_sweeps || [];\n  const direction = entryConfirmation.direction;\n  const entryPrice = entryConfirmation.entry_price;\n\n  let riskManagement = { valid: false, reason: null };\n\n  if (!entryConfirmation.valid || !entryPrice || direction === \"NO_TRADE\") {\n    riskManagement.reason = \"No valid 5M entry confirmation\";\n  } else {\n    const swingHighs = swings.filter(s => s.type === \"SWING_HIGH\");\n    const swingLows = swings.filter(s => s.type === \"SWING_LOW\");\n    let stopLoss = null;\n\n    if (direction === \"BUY\") {\n      const bullishSweep = liquiditySweeps.filter(s => s.type === \"SELL_SIDE_LIQUIDITY_SWEEP\").at(-1);\n      const lastSwingLow = swingLows.at(-1);\n      if (bullishSweep) stopLoss = bullishSweep.low;\n      else if (lastSwingLow) stopLoss = lastSwingLow.price;\n    }\n\n    if (direction === \"SELL\") {\n      const bearishSweep = liquiditySweeps.filter(s => s.type === \"BUY_SIDE_LIQUIDITY_SWEEP\").at(-1);\n      const lastSwingHigh = swingHighs.at(-1);\n      if (bearishSweep) stopLoss = bearishSweep.high;\n      else if (lastSwingHigh) stopLoss = lastSwingHigh.price;\n    }\n\n    if (stopLoss !== null) {\n      const risk = Math.abs(entryPrice - stopLoss);\n      if (risk > 0) {\n        let tp1, tp2;\n        if (direction === \"BUY\") { tp1 = entryPrice + risk * 2; tp2 = entryPrice + risk * 3; }\n        else { tp1 = entryPrice - risk * 2; tp2 = entryPrice - risk * 3; }\n        riskManagement = { valid: true, direction, entry: entryPrice, stop_loss: stopLoss, risk_distance: risk, take_profit_1_rr_2: tp1, take_profit_2_rr_3: tp2, rr_options: [\"1:2\", \"1:3\"] };\n      }\n    }\n  }\n\n  return { json: { ...input, risk_management: riskManagement } };\n});"
+      },
+      "id": "88b12634-0bca-4909-ae7e-9b27ee2c871f",
+      "name": "SMC - Risk Management Engine V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "return items.map(item => {\n  const input = item.json;\n  const confluence = input.confluence || {};\n  const entryConfirmation = input.entry_confirmation || {};\n  const risk = input.risk_management || {};\n\n  const tradeValid =\n    confluence.setup_valid === true &&\n    entryConfirmation.valid === true &&\n    risk.valid === true &&\n    risk.take_profit_1_rr_2 !== undefined &&\n    risk.take_profit_2_rr_3 !== undefined;\n\n  let tradeSetup = {\n    valid: false,\n    status: \"NO_TRADE\",\n    symbol: input.symbol || null,\n    direction: null,\n    entry: null,\n    stop_loss: null,\n    take_profit_rr_2: null,\n    take_profit_rr_3: null,\n    confluence_score: confluence.score || 0,\n    reasons: confluence.reasons || [],\n    decision: \"NO_TRADE\"\n  };\n\n  if (tradeValid) {\n    tradeSetup = {\n      valid: true,\n      status: \"READY_FOR_REVIEW\",\n      symbol: input.symbol || null,\n      direction: risk.direction,\n      timeframe_entry: \"5min\",\n      entry: risk.entry,\n      stop_loss: risk.stop_loss,\n      take_profit_rr_2: risk.take_profit_1_rr_2,\n      take_profit_rr_3: risk.take_profit_2_rr_3,\n      confluence_score: confluence.score,\n      reasons: confluence.reasons || [],\n      decision: \"MANUAL_REVIEW_REQUIRED\"\n    };\n  }\n\n  return {\n    json: {\n      symbol: input.symbol || null,\n      trade_setup: tradeSetup,\n      debug: {\n        confluence_setup_valid: confluence.setup_valid,\n        confluence_score: confluence.score,\n        entry_confirmation_valid: entryConfirmation.valid,\n        risk_valid: risk.valid\n      }\n    }\n  };\n});"
+      },
+      "id": "4ba8c1eb-c98b-497d-b6b9-343124e228bc",
+      "name": "SMC - Final Trade Setup V1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3584,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "96cd67b5-3fec-4d1b-a55f-40e01ae9ee17",
+              "leftValue": "={{ $json.trade_setup.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e1ae2069-7851-4c0d-abcd-026e2ad672ae",
+      "name": "Trade Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        3808,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "5464368206",
+        "text": "=🚨 SMC TRADE SETUP\n\nSymbol: {{ $json.trade_setup.symbol }}\nDirection: {{ $json.trade_setup.direction }}\n\nEntry: {{ $json.trade_setup.entry }}\nStop Loss: {{ $json.trade_setup.stop_loss }}\n\nTP 1 — RR 1:2: {{ $json.trade_setup.take_profit_rr_2 }}\nTP 2 — RR 1:3: {{ $json.trade_setup.take_profit_rr_3 }}\n\nConfluence Score: {{ $json.trade_setup.confluence_score }}/100\n\nStatus: READY FOR MANUAL REVIEW\n\nReasons:\n✅ {{ ($json.trade_setup.reasons || []).join(\"\\n✅ \") }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "dfa19ed3-e93f-4f6f-a55e-bb4b507e4757",
+      "name": "Send SMC Signal",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        4032,
+        0
+      ],
+      "webhookId": "ebf6fdfe-943d-4f48-9075-e659c068da61"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Define Symbols & Timeframes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Define Symbols & Timeframes": {
+      "main": [
+        [
+          {
+            "node": "Get Market Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Market Data": {
+      "main": [
+        [
+          {
+            "node": "Normalize Market Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Market Data": {
+      "main": [
+        [
+          {
+            "node": "SMC - Structure Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Structure Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - BOS Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - BOS Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - CHoCH MSS Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - CHoCH MSS Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Liquidity Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Liquidity Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - FVG Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - FVG Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Order Block Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Order Block Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Premium Discount Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Premium Discount Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - HTF Bias Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - HTF Bias Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Multi-Timeframe Context V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Multi-Timeframe Context V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Confluence Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Confluence Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - 5M Entry Confirmation V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - 5M Entry Confirmation V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Risk Management Engine V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Risk Management Engine V1": {
+      "main": [
+        [
+          {
+            "node": "SMC - Final Trade Setup V1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMC - Final Trade Setup V1": {
+      "main": [
+        [
+          {
+            "node": "Trade Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trade Valid?": {
+      "main": [
+        [
+          {
+            "node": "Send SMC Signal",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "492e012c-3f7f-464b-ad5d-6ac100cfa9fe",
+  "meta": {
+    "instanceId": "583e62aa8b614bb1e77a168a63638aa95ac8178584082ace0be8238a9ebc8473"
+  },
+  "nodeGroups": [],
+  "id": "b94sRXC7bvuzi0Ny",
+  "tags": []
+}
